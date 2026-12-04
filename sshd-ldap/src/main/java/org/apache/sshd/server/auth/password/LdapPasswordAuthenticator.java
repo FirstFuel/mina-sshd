@@ -23,6 +23,7 @@ import java.util.Map;
 
 import javax.naming.NamingException;
 
+import org.apache.sshd.common.util.GenericUtils;
 import org.apache.sshd.server.auth.LdapAuthenticator;
 import org.apache.sshd.server.session.ServerSession;
 
@@ -78,12 +79,48 @@ public class LdapPasswordAuthenticator extends LdapAuthenticator implements Pass
         }
     }
 
+    @Override
+    protected String resolveSearchFilter(ServerSession session, Map<?, ?> ldapConfig, String username, String password) throws NamingException {
+        // escape the values (RFC 4515) so that e.g. a "*" password cannot match any stored one
+        return super.resolveSearchFilter(session, ldapConfig, escapeFilterValue(username), escapeFilterValue(password));
+    }
+
+    private static String escapeFilterValue(String value) {
+        if (value == null) {
+            return null;
+        }
+
+        StringBuilder sb = new StringBuilder(value.length());
+        for (int index = 0; index < value.length(); index++) {
+            char c = value.charAt(index);
+            switch (c) {
+                case '\\':
+                    sb.append("\\5c");
+                    break;
+                case '*':
+                    sb.append("\\2a");
+                    break;
+                case '(':
+                    sb.append("\\28");
+                    break;
+                case ')':
+                    sb.append("\\29");
+                    break;
+                case '\0':
+                    sb.append("\\00");
+                    break;
+                default:
+                    sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
+
     protected boolean authenticate(String username, String password, ServerSession session, Map<String, ?> attrs) {
         /*
-         * By default we assume that the user + password are the same for
-         * accessing the LDAP as the user's account, so the very LDAP query
-         * success is enough
+         * A search that matches no entry completes without error, so
+         * only accept if an entry was actually found
          */
-        return true;
+        return GenericUtils.isNotEmpty(attrs);
     }
 }
