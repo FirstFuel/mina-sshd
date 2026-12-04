@@ -21,8 +21,10 @@ package org.apache.sshd.client.keyverifier;
 
 import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.io.Writer;
+import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -120,6 +122,8 @@ public class KnownHostsServerKeyVerifier
     private final AtomicReference<Collection<HostEntryPair>> keysHolder =
             new AtomicReference<>(Collections.emptyList());
     private ModifiedServerKeyAcceptor modKeyAcceptor;
+    // true if some entries of the last loaded file were skipped
+    private volatile boolean incompleteHostEntries;
 
     public KnownHostsServerKeyVerifier(ServerKeyVerifier delegate, Path file) {
         this(delegate, file, IoUtils.EMPTY_LINK_OPTIONS);
@@ -154,24 +158,33 @@ public class KnownHostsServerKeyVerifier
 
     @Override
     public boolean verifyServerKey(ClientSession clientSession, SocketAddress remoteAddress, PublicKey serverKey) {
-        Collection<HostEntryPair> knownHosts = getLoadedHostsEntries();
-        try {
-            if (checkReloadRequired()) {
-                Path file = getPath();
-                if (exists()) {
-                    knownHosts = reloadKnownHosts(file);
-                } else {
-                    if (log.isDebugEnabled()) {
-                        log.debug("verifyServerKey({})[{}] missing known hosts file {}",
-                                  clientSession, remoteAddress, file);
+        Collection<HostEntryPair> knownHosts;
+        Throwable failure = null;
+        // the reload check updates the file attributes, so concurrent callers must wait for the reload outcome
+        synchronized (updateLock) {
+            try {
+                if (checkReloadRequired()) {
+                    Path file = getPath();
+                    if (exists()) {
+                        setLoadedHostsEntries(reloadKnownHosts(file));
+                    } else {
+                        if (log.isDebugEnabled()) {
+                            log.debug("verifyServerKey({})[{}] missing known hosts file {}",
+                                      clientSession, remoteAddress, file);
+                        }
+                        setLoadedHostsEntries(Collections.emptyList());
+                        incompleteHostEntries = false;
                     }
-                    knownHosts = Collections.emptyList();
                 }
-
-                setLoadedHostsEntries(knownHosts);
+            } catch (Throwable t) {
+                resetReloadAttributes();    // make sure we re-attempt the load on next verification
+                failure = t;
             }
-        } catch (Throwable t) {
-            return acceptIncompleteHostKeys(clientSession, remoteAddress, serverKey, t);
+            knownHosts = getLoadedHostsEntries();
+        }
+
+        if (failure != null) {
+            return acceptIncompleteHostKeys(clientSession, remoteAddress, serverKey, failure);
         }
 
         return acceptKnownHostEntries(clientSession, remoteAddress, serverKey, knownHosts);
@@ -192,16 +205,20 @@ public class KnownHostsServerKeyVerifier
      * @throws GeneralSecurityException If failed to resolve the encoded public keys
      */
     protected List<HostEntryPair> reloadKnownHosts(Path file) throws IOException, GeneralSecurityException {
-        Collection<KnownHostEntry> entries = KnownHostEntry.readKnownHostEntries(file);
+        Collection<String> skipped = new ArrayList<>();
+        Collection<KnownHostEntry> entries;
+        try (BufferedReader rdr = new BufferedReader(new InputStreamReader(Files.newInputStream(file), StandardCharsets.UTF_8))) {
+            entries = KnownHostEntry.readKnownHostEntries(rdr, skipped);
+        }
+        for (String reason : skipped) {
+            log.warn("reloadKnownHosts({}) skipped entry: {}", file, reason);
+        }
         if (log.isDebugEnabled()) {
             log.debug("reloadKnownHosts({}) loaded {} entries", file, entries.size());
         }
         updateReloadAttributes();
 
-        if (GenericUtils.isEmpty(entries)) {
-            return Collections.emptyList();
-        }
-
+        boolean incomplete = !skipped.isEmpty();
         List<HostEntryPair> keys = new ArrayList<>(entries.size());
         PublicKeyEntryResolver resolver = getFallbackPublicKeyEntryResolver();
         for (KnownHostEntry entry : entries) {
@@ -209,8 +226,11 @@ public class KnownHostsServerKeyVerifier
                 PublicKey key = resolveHostKey(entry, resolver);
                 if (key != null) {
                     keys.add(new HostEntryPair(entry, key));
+                } else {
+                    incomplete = true;
                 }
             } catch (Throwable t) {
+                incomplete = true;
                 log.warn("reloadKnownHosts({}) failed ({}) to load key of {}: {}",
                          file, t.getClass().getSimpleName(), entry, t.getMessage());
                 if (log.isDebugEnabled()) {
@@ -219,6 +239,7 @@ public class KnownHostsServerKeyVerifier
             }
         }
 
+        incompleteHostEntries = incomplete;
         return keys;
     }
 
@@ -500,6 +521,30 @@ public class KnownHostsServerKeyVerifier
             return null;
         }
 
+        // OpenSSH records hosts on a non-default port as "[host]:port" - prefer such entries
+        SocketAddress portAddress = clientSession.getConnectAddress();
+        if (portAddress == null) {
+            portAddress = remoteAddress;
+        }
+        int port = (portAddress instanceof InetSocketAddress) ? ((InetSocketAddress) portAddress).getPort()
+                : (portAddress instanceof SshdSocketAddress) ? ((SshdSocketAddress) portAddress).getPort() : 0;
+        if ((port > 0) && (port != SshConfigFileReader.DEFAULT_PORT)) {
+            Collection<String> portCandidates = new ArrayList<>(candidates.size());
+            for (String host : candidates) {
+                portCandidates.add("[" + host + "]:" + port);
+            }
+
+            HostEntryPair match = findKnownHostEntry(clientSession, remoteAddress, knownHosts, portCandidates);
+            if (match != null) {
+                return match;
+            }
+        }
+
+        return findKnownHostEntry(clientSession, remoteAddress, knownHosts, candidates);
+    }
+
+    private HostEntryPair findKnownHostEntry(
+            ClientSession clientSession, SocketAddress remoteAddress, Collection<HostEntryPair> knownHosts, Collection<String> candidates) {
         for (HostEntryPair match : knownHosts) {
             KnownHostEntry entry = match.getHostEntry();
             for (String host : candidates) {
@@ -526,29 +571,30 @@ public class KnownHostsServerKeyVerifier
     }
 
     /**
-     * Called if failed to reload known hosts - by default invokes
-     * {@link #acceptUnknownHostKey(ClientSession, SocketAddress, PublicKey)}
+     * Called if failed to reload known hosts - by default rejects the server
+     * key, since the known host entries cannot be verified
      *
      * @param clientSession The {@link ClientSession}
      * @param remoteAddress The remote host address
      * @param serverKey The presented server {@link PublicKey}
      * @param reason The {@link Throwable} that indicates the reload failure
      * @return {@code true} if accept the server key anyway
-     * @see #acceptUnknownHostKey(ClientSession, SocketAddress, PublicKey)
      */
     protected boolean acceptIncompleteHostKeys(ClientSession clientSession, SocketAddress remoteAddress, PublicKey serverKey, Throwable reason) {
-        log.warn("Failed ({}) to reload server keys from {}: {}",
-                reason.getClass().getSimpleName(), getPath(), reason.getMessage());
+        log.warn("Failed ({}) to reload server keys from {} - rejecting key of {}: {}",
+                reason.getClass().getSimpleName(), getPath(), remoteAddress, reason.getMessage());
         if (log.isDebugEnabled()) {
             log.debug(getPath() + " reload failure details", reason);
         }
-        return acceptUnknownHostKey(clientSession, remoteAddress, serverKey);
+        return false;
     }
 
     /**
      * Invoked if none of the known hosts matches the current one - by default invokes the delegate.
      * If the delegate accepts the key, then it is <U>appended</U> to the currently monitored entries
-     * and the file is updated
+     * and the file is updated. <B>Note:</B> if some entries of the file could not be loaded then
+     * the key is rejected without consulting the delegate, since a skipped entry may belong to
+     * this host
      *
      * @param clientSession The {@link ClientSession}
      * @param remoteAddress The remote host address
@@ -561,6 +607,12 @@ public class KnownHostsServerKeyVerifier
         if (log.isDebugEnabled()) {
             log.debug("acceptUnknownHostKey({}) host={}, key={}",
                       clientSession, remoteAddress, KeyUtils.getFingerPrint(serverKey));
+        }
+
+        if (incompleteHostEntries) {
+            log.warn("acceptUnknownHostKey({}) host={} rejected key={}-{} since some entries of {} could not be loaded",
+                     clientSession, remoteAddress, KeyUtils.getKeyType(serverKey), KeyUtils.getFingerPrint(serverKey), getPath());
+            return false;
         }
 
         if (delegate.verifyServerKey(clientSession, remoteAddress, serverKey)) {

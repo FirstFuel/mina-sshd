@@ -23,14 +23,22 @@ import java.io.File;
 import java.io.IOException;
 import java.net.SocketAddress;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFilePermission;
+import java.security.GeneralSecurityException;
 import java.security.KeyPair;
 import java.security.PublicKey;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.EnumSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -40,6 +48,7 @@ import org.apache.sshd.client.config.hosts.KnownHostHashValue;
 import org.apache.sshd.client.keyverifier.KnownHostsServerKeyVerifier.HostEntryPair;
 import org.apache.sshd.client.session.ClientSession;
 import org.apache.sshd.common.NamedFactory;
+import org.apache.sshd.common.config.SshConfigFileReader;
 import org.apache.sshd.common.config.keys.AuthorizedKeyEntry;
 import org.apache.sshd.common.config.keys.KeyUtils;
 import org.apache.sshd.common.config.keys.PublicKeyEntry;
@@ -47,10 +56,12 @@ import org.apache.sshd.common.config.keys.PublicKeyEntryResolver;
 import org.apache.sshd.common.mac.Mac;
 import org.apache.sshd.common.random.JceRandomFactory;
 import org.apache.sshd.common.util.GenericUtils;
+import org.apache.sshd.common.util.OsUtils;
 import org.apache.sshd.common.util.ValidateUtils;
 import org.apache.sshd.common.util.net.SshdSocketAddress;
 import org.apache.sshd.util.test.BaseTestSupport;
 import org.apache.sshd.util.test.Utils;
+import org.junit.Assume;
 import org.junit.BeforeClass;
 import org.junit.FixMethodOrder;
 import org.junit.Test;
@@ -307,6 +318,119 @@ public class KnownHostsServerKeyVerifierTest extends BaseTestSupport {
         assertTrue("Unexpected extra updated entries: " + updatedKeys, updatedKeys.isEmpty());
     }
 
+    @Test
+    public void testIncompleteFileStillEnforcesLoadedEntries() throws Exception {
+        Path path = createKnownHostsCopy();
+        List<String> lines = new ArrayList<>(Files.readAllLines(path, StandardCharsets.UTF_8));
+        // lines that cannot be loaded must not void the other entries
+        lines.add("ed25519.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl");
+        lines.add("this is not a valid entry");
+        lines.add("broken.example.com ssh-rsa AAAAinvalid");
+        Files.write(path, lines, StandardCharsets.UTF_8);
+        byte[] contents = Files.readAllBytes(path);
+
+        AtomicInteger delegateCount = new AtomicInteger(0);
+        ServerKeyVerifier delegate = (clientSession, remoteAddress, serverKey) -> {
+            delegateCount.incrementAndGet();
+            return true;
+        };
+        ServerKeyVerifier verifier = new KnownHostsServerKeyVerifier(delegate, path);
+        PublicKey modifiedKey = Utils.generateKeyPair(KeyUtils.RSA_ALGORITHM, 1024).getPublic();
+        for (Map.Entry<String, PublicKey> ke : HOST_KEYS.entrySet()) {
+            String host = ke.getKey();
+            assertTrue("Failed to verify host=" + host, invokeVerifier(verifier, host, ke.getValue()));
+            assertFalse("Unexpected modified key acceptance for host=" + host, invokeVerifier(verifier, host, modifiedKey));
+        }
+
+        // the host may be the one of a skipped line, so it must not be accepted as a new one
+        assertFalse("Unexpected unknown host acceptance", invokeVerifier(verifier, "ed25519.example.com", modifiedKey));
+        assertEquals("Unexpected delegate invocations", 0, delegateCount.get());
+        assertArrayEquals("Known hosts file modified", contents, Files.readAllBytes(path));
+    }
+
+    @Test
+    public void testRejectIfFailedToLoadFile() throws Exception {
+        Path path = createKnownHostsCopy();
+        byte[] contents = Files.readAllBytes(path);
+        AtomicInteger delegateCount = new AtomicInteger(0);
+        ServerKeyVerifier delegate = (clientSession, remoteAddress, serverKey) -> {
+            delegateCount.incrementAndGet();
+            return true;
+        };
+        ServerKeyVerifier verifier = new KnownHostsServerKeyVerifier(delegate, path) {
+            @Override
+            protected List<HostEntryPair> reloadKnownHosts(Path file) throws IOException, GeneralSecurityException {
+                throw new IOException("Simulated load failure of " + file);
+            }
+        };
+
+        PublicKey modifiedKey = Utils.generateKeyPair(KeyUtils.RSA_ALGORITHM, 1024).getPublic();
+        // repeat to make sure there is no fall back to previously cached entries on subsequent calls
+        for (int index = 0; index < Byte.SIZE; index++) {
+            for (String host : HOST_KEYS.keySet()) {
+                assertFalse("Unexpected acceptance #" + index + " for host=" + host, invokeVerifier(verifier, host, modifiedKey));
+            }
+        }
+
+        assertEquals("Unexpected delegate invocations", 0, delegateCount.get());
+        assertArrayEquals("Known hosts file modified", contents, Files.readAllBytes(path));
+    }
+
+    @Test
+    public void testRejectIfStrictPermissionsViolated() throws Exception {
+        Assume.assumeTrue("Permissions checked only on Unix", OsUtils.isUNIX());
+        Path path = createKnownHostsCopy();
+        Set<PosixFilePermission> perms = EnumSet.copyOf(Files.getPosixFilePermissions(path));
+        perms.add(PosixFilePermission.OTHERS_WRITE);
+        Files.setPosixFilePermissions(path, perms);
+        byte[] contents = Files.readAllBytes(path);
+
+        AtomicInteger delegateCount = new AtomicInteger(0);
+        ServerKeyVerifier delegate = (clientSession, remoteAddress, serverKey) -> {
+            delegateCount.incrementAndGet();
+            return true;
+        };
+        ServerKeyVerifier verifier = new DefaultKnownHostsServerKeyVerifier(delegate, true, path);
+        PublicKey modifiedKey = Utils.generateKeyPair(KeyUtils.RSA_ALGORITHM, 1024).getPublic();
+        for (int index = 0; index < Byte.SIZE; index++) {
+            for (String host : HOST_KEYS.keySet()) {
+                assertFalse("Unexpected acceptance #" + index + " for host=" + host, invokeVerifier(verifier, host, modifiedKey));
+            }
+        }
+
+        assertEquals("Unexpected delegate invocations", 0, delegateCount.get());
+        assertArrayEquals("Known hosts file modified", contents, Files.readAllBytes(path));
+    }
+
+    @Test
+    public void testHostPortAndIPv6Entries() throws Exception {
+        PublicKey defaultPortKey = Utils.generateKeyPair(KeyUtils.RSA_ALGORITHM, 1024).getPublic();
+        PublicKey otherPortKey = Utils.generateKeyPair(KeyUtils.RSA_ALGORITHM, 1024).getPublic();
+        PublicKey ipv6Key = Utils.generateKeyPair(KeyUtils.RSA_ALGORITHM, 1024).getPublic();
+        Path path = getKnownHostCopyPath();
+        Files.write(path, Arrays.asList(
+                "[mixed.example.com]:2222 " + PublicKeyEntry.toString(otherPortKey),
+                "mixed.example.com " + PublicKeyEntry.toString(defaultPortKey),
+                "::1,[::1]:2222 " + PublicKeyEntry.toString(ipv6Key)),
+                StandardCharsets.UTF_8);
+
+        AtomicInteger delegateCount = new AtomicInteger(0);
+        ServerKeyVerifier delegate = (clientSession, remoteAddress, serverKey) -> {
+            delegateCount.incrementAndGet();
+            return true;
+        };
+        ServerKeyVerifier verifier = new KnownHostsServerKeyVerifier(delegate, path);
+        assertTrue("Non-default port key not accepted", invokeVerifier(verifier, "mixed.example.com", 2222, otherPortKey));
+        assertFalse("Default port key accepted for non-default port", invokeVerifier(verifier, "mixed.example.com", 2222, defaultPortKey));
+        assertTrue("Default port key not accepted", invokeVerifier(verifier, "mixed.example.com", SshConfigFileReader.DEFAULT_PORT, defaultPortKey));
+        assertFalse("Non-default port key accepted for default port",
+                invokeVerifier(verifier, "mixed.example.com", SshConfigFileReader.DEFAULT_PORT, otherPortKey));
+        assertTrue("IPv6 key not accepted", invokeVerifier(verifier, "::1", SshConfigFileReader.DEFAULT_PORT, ipv6Key));
+        assertTrue("IPv6 non-default port key not accepted", invokeVerifier(verifier, "::1", 2222, ipv6Key));
+        assertFalse("Modified IPv6 key accepted", invokeVerifier(verifier, "::1", SshConfigFileReader.DEFAULT_PORT, defaultPortKey));
+        assertEquals("Unexpected delegate invocations", 0, delegateCount.get());
+    }
+
     private Path createKnownHostsCopy() throws IOException {
         Path file = getKnownHostCopyPath();
         Files.copy(entriesFile, file, StandardCopyOption.REPLACE_EXISTING);
@@ -320,7 +444,11 @@ public class KnownHostsServerKeyVerifierTest extends BaseTestSupport {
     }
 
     private boolean invokeVerifier(ServerKeyVerifier verifier, String host, PublicKey serverKey) {
-        SocketAddress address = new SshdSocketAddress(host, 7365);
+        return invokeVerifier(verifier, host, 7365, serverKey);
+    }
+
+    private boolean invokeVerifier(ServerKeyVerifier verifier, String host, int port, PublicKey serverKey) {
+        SocketAddress address = new SshdSocketAddress(host, port);
         ClientSession session = Mockito.mock(ClientSession.class);
         Mockito.when(session.getConnectAddress()).thenReturn(address);
         Mockito.when(session.toString()).thenReturn(getCurrentTestName() + "[" + host + "]");
