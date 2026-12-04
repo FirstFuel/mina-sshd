@@ -397,9 +397,10 @@ public class SshClient extends AbstractFactoryManager implements ClientFactoryMa
                 factories = forwarders;
             } else {
                 // create a copy in case un-modifiable original
-                factories = new ArrayList<>(factories.size() + forwarders.size());
-                factories.addAll(factories);
-                factories.addAll(forwarders);
+                List<NamedFactory<Channel>> merged = new ArrayList<>(factories.size() + forwarders.size());
+                merged.addAll(factories);
+                merged.addAll(forwarders);
+                factories = merged;
             }
 
             setChannelFactories(factories);

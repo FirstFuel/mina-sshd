@@ -232,6 +232,7 @@ public class PtyCapableChannelSession extends ChannelSession {
             buffer.putInt(getRecipient());
             buffer.putString(channelType);
             buffer.putBoolean(false);   // want-reply
+            session.setAttribute(SshAgentFactory.AGENT_FORWARDING_REQUESTED, Boolean.TRUE);
             writePacket(buffer);
         }
 
