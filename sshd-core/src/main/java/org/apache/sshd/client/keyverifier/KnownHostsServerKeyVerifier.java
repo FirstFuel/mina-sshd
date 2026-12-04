@@ -255,8 +255,27 @@ public class KnownHostsServerKeyVerifier
 
     protected boolean acceptKnownHostEntries(
             ClientSession clientSession, SocketAddress remoteAddress, PublicKey serverKey, Collection<HostEntryPair> knownHosts) {
-        // TODO allow for several candidates and check if ANY of them matches the key and has 'revoked' marker
-        HostEntryPair match = findKnownHostEntry(clientSession, remoteAddress, knownHosts);
+        /*
+         * Check ALL the entries matching the host: reject if ANY of them is a revoked
+         * entry for the presented key, and use only non-marker entries as candidate
+         * host keys (e.g., '@cert-authority' keys are not host keys)
+         */
+        HostEntryPair match = null;
+        for (HostEntryPair candidate : findKnownHostEntries(clientSession, remoteAddress, knownHosts)) {
+            String marker = candidate.getHostEntry().getMarker();
+            boolean sameKey = KeyUtils.compareKeys(candidate.getServerKey(), serverKey);
+            if ("revoked".equalsIgnoreCase(marker)) {
+                if (sameKey) {
+                    log.debug("acceptKnownHostEntries({})[{}] key={}-{} marked as {}",
+                              clientSession, remoteAddress, KeyUtils.getKeyType(serverKey), KeyUtils.getFingerPrint(serverKey), marker);
+                    return false;
+                }
+            } else if (GenericUtils.isEmpty(marker)
+                    && ((match == null) || (sameKey && (!KeyUtils.compareKeys(match.getServerKey(), serverKey))))) {
+                match = candidate;
+            }
+        }
+
         if (match == null) {
             return acceptUnknownHostKey(clientSession, remoteAddress, serverKey);
         }
@@ -486,43 +505,58 @@ public class KnownHostsServerKeyVerifier
 
     protected HostEntryPair findKnownHostEntry(
             ClientSession clientSession, SocketAddress remoteAddress, Collection<HostEntryPair> knownHosts) {
+        List<HostEntryPair> matches = findKnownHostEntries(clientSession, remoteAddress, knownHosts);
+        return GenericUtils.isEmpty(matches) ? null : matches.get(0);
+    }
+
+    /**
+     * @param clientSession The {@link ClientSession}
+     * @param remoteAddress The remote host address
+     * @param knownHosts The currently loaded entries
+     * @return A {@link List} of <U>all</U> the entries whose host pattern(s) match the
+     * server - in the same order as the known hosts entries (never {@code null})
+     */
+    protected List<HostEntryPair> findKnownHostEntries(
+            ClientSession clientSession, SocketAddress remoteAddress, Collection<HostEntryPair> knownHosts) {
         if (GenericUtils.isEmpty(knownHosts)) {
-            return null;
+            return Collections.emptyList();
         }
 
         Collection<String> candidates = resolveHostNetworkIdentities(clientSession, remoteAddress);
         if (log.isDebugEnabled()) {
-            log.debug("findKnownHostEntry({})[{}] host network identities: {}",
+            log.debug("findKnownHostEntries({})[{}] host network identities: {}",
                       clientSession, remoteAddress, candidates);
         }
 
         if (GenericUtils.isEmpty(candidates)) {
-            return null;
+            return Collections.emptyList();
         }
 
+        List<HostEntryPair> matches = new ArrayList<>();
         for (HostEntryPair match : knownHosts) {
             KnownHostEntry entry = match.getHostEntry();
             for (String host : candidates) {
                 try {
                     if (entry.isHostMatch(host)) {
                         if (log.isDebugEnabled()) {
-                            log.debug("findKnownHostEntry({})[{}] matched host={} for entry={}",
+                            log.debug("findKnownHostEntries({})[{}] matched host={} for entry={}",
                                        clientSession, remoteAddress, host, entry);
                         }
-                        return match;
+                        matches.add(match);
+                        break;
                     }
                 } catch (RuntimeException | Error e) {
-                    log.warn("findKnownHostEntry({})[{}] failed ({}) to check host={} for entry={}: {}",
+                    log.warn("findKnownHostEntries({})[{}] failed ({}) to check host={} for entry={}: {}",
                              clientSession, remoteAddress, e.getClass().getSimpleName(),
                              host, entry.getConfigLine(), e.getMessage());
                     if (log.isDebugEnabled()) {
-                        log.debug("findKnownHostEntry(" + clientSession + ") host=" + host + ", entry=" + entry + " match failure details", e);
+                        log.debug("findKnownHostEntries(" + clientSession + ") host=" + host + ", entry=" + entry + " match failure details", e);
                     }
                 }
             }
         }
 
-        return null;    // no match found
+        return matches;
     }
 
     /**
