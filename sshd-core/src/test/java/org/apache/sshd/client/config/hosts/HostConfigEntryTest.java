@@ -170,14 +170,14 @@ public class HostConfigEntryTest extends BaseTestSupport {
             assertTrue("Valid character not recognized: " + String.valueOf(ch), HostPatternsHolder.isValidPatternChar(ch));
         }
 
-        for (char ch : new char[] {'-', '_', '.', HostPatternsHolder.SINGLE_CHAR_PATTERN, HostPatternsHolder.WILDCARD_PATTERN}) {
+        for (char ch : new char[] {'-', '_', '.', ':', '[', ']', HostPatternsHolder.SINGLE_CHAR_PATTERN, HostPatternsHolder.WILDCARD_PATTERN}) {
             assertTrue("Valid character not recognized: " + String.valueOf(ch), HostPatternsHolder.isValidPatternChar(ch));
         }
 
         for (char ch : new char[] {
-            '(', ')', '{', '}', '[', ']', '@',
+            '(', ')', '{', '}', '@',
             '#', '$', '^', '&', '%', '~', '<', '>',
-            ',', '/', '\\', '\'', '"', ':', ';'
+            ',', '/', '\\', '\'', '"', ';'
         }) {
             assertFalse("Unexpected valid character: " + String.valueOf(ch), HostPatternsHolder.isValidPatternChar(ch));
         }
