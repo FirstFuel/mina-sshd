@@ -319,6 +319,94 @@ public class KnownHostsServerKeyVerifierTest extends BaseTestSupport {
     }
 
     @Test
+    public void testRevokedKeyRejectedRegardlessOfOrder() throws Exception {
+        String host = "10.163.4.61";
+        PublicKey key = HOST_KEYS.get(host);
+        Path path = getKnownHostCopyPath();
+        Files.write(path, Arrays.asList(
+                host + " " + PublicKeyEntry.toString(key),
+                KnownHostEntry.MARKER_INDICATOR + "revoked * " + PublicKeyEntry.toString(key)), StandardCharsets.UTF_8);
+        ServerKeyVerifier verifier = new KnownHostsServerKeyVerifier((clientSession, remoteAddress, serverKey) -> {
+            fail("verifyServerKey(" + clientSession + ")[" + remoteAddress + "] unexpected invocation");
+            return false;
+        }, path);
+        assertFalse("Revoked key accepted", invokeVerifier(verifier, host, key));
+    }
+
+    @Test
+    public void testPortSpecificKeysAndMarkers() throws Exception {
+        String host = "10.163.4.61";
+        PublicKey rsaKey = HOST_KEYS.get(host);
+        PublicKey ecKey = HOST_KEYS.get("10.23.222.127");
+        String portHost = "[" + host + "]:2222";
+        Path path = getKnownHostCopyPath();
+        List<String> lines = Arrays.asList(
+                KnownHostEntry.MARKER_INDICATOR + "cert-authority * " + PublicKeyEntry.toString(ecKey),
+                portHost + " " + PublicKeyEntry.toString(rsaKey),
+                portHost + " " + PublicKeyEntry.toString(ecKey));
+        Files.write(path, lines, StandardCharsets.UTF_8);
+        ServerKeyVerifier verifier = new KnownHostsServerKeyVerifier(RejectAllServerKeyVerifier.INSTANCE, path);
+        assertTrue("RSA port key not accepted", invokeVerifier(verifier, host, 2222, rsaKey));
+        assertTrue("ECDSA port key not accepted", invokeVerifier(verifier, host, 2222, ecKey));
+
+        lines = new ArrayList<>(lines);
+        lines.add(KnownHostEntry.MARKER_INDICATOR + "revoked * " + PublicKeyEntry.toString(rsaKey));
+        Files.write(path, lines, StandardCharsets.UTF_8);
+        verifier = new KnownHostsServerKeyVerifier(AcceptAllServerKeyVerifier.INSTANCE, path);
+        assertFalse("Revoked port key accepted", invokeVerifier(verifier, host, 2222, rsaKey));
+        assertTrue("Non-revoked port key not accepted", invokeVerifier(verifier, host, 2222, ecKey));
+    }
+
+    @Test
+    public void testMultipleKeyTypesForSameHost() throws Exception {
+        String host = "10.163.4.61";
+        PublicKey rsaKey = HOST_KEYS.get(host);
+        PublicKey ecKey = HOST_KEYS.get("10.23.222.127");
+        Path path = getKnownHostCopyPath();
+        Files.write(path, Arrays.asList(
+                KnownHostEntry.MARKER_INDICATOR + "cert-authority * " + PublicKeyEntry.toString(ecKey),
+                host + " " + PublicKeyEntry.toString(rsaKey),
+                host + " " + PublicKeyEntry.toString(ecKey)), StandardCharsets.UTF_8);
+        ServerKeyVerifier verifier = new KnownHostsServerKeyVerifier((clientSession, remoteAddress, serverKey) -> {
+            fail("verifyServerKey(" + clientSession + ")[" + remoteAddress + "] unexpected invocation");
+            return false;
+        }, path) {
+            @Override
+            public boolean acceptModifiedServerKey(
+                    ClientSession clientSession, SocketAddress remoteAddress,
+                    KnownHostEntry entry, PublicKey expected, PublicKey actual) throws Exception {
+                fail("acceptModifiedServerKey(" + clientSession + ")[" + remoteAddress + "] unexpected invocation");
+                return false;
+            }
+        };
+        assertTrue("RSA key not accepted", invokeVerifier(verifier, host, rsaKey));
+        assertTrue("ECDSA key not accepted", invokeVerifier(verifier, host, ecKey));
+    }
+
+    @Test
+    public void testAcceptModifiedServerKeyKeepsMarkerLines() throws Exception {
+        String host = "10.163.4.61";
+        PublicKey key = HOST_KEYS.get(host);
+        PublicKey modifiedKey = Utils.generateKeyPair(KeyUtils.RSA_ALGORITHM, 1024).getPublic();
+        String revokedLine = KnownHostEntry.MARKER_INDICATOR + "revoked " + host + " " + PublicKeyEntry.toString(HOST_KEYS.get(HASHED_HOST));
+        Path path = getKnownHostCopyPath();
+        Files.write(path, Arrays.asList(revokedLine, host + " " + PublicKeyEntry.toString(key)), StandardCharsets.UTF_8);
+        ServerKeyVerifier verifier = new KnownHostsServerKeyVerifier(AcceptAllServerKeyVerifier.INSTANCE, path) {
+            @Override
+            public boolean acceptModifiedServerKey(
+                    ClientSession clientSession, SocketAddress remoteAddress,
+                    KnownHostEntry entry, PublicKey expected, PublicKey actual) throws Exception {
+                assertNull("Unexpected marker entry: " + entry, entry.getMarker());
+                return true;
+            }
+        };
+        assertTrue("Modified key not accepted", invokeVerifier(verifier, host, modifiedKey));
+        assertEquals("Mismatched updated file",
+                Arrays.asList(revokedLine, host + " " + PublicKeyEntry.toString(modifiedKey)),
+                Files.readAllLines(path, StandardCharsets.UTF_8));
+    }
+
+    @Test
     public void testIncompleteFileStillEnforcesLoadedEntries() throws Exception {
         Path path = createKnownHostsCopy();
         List<String> lines = new ArrayList<>(Files.readAllLines(path, StandardCharsets.UTF_8));
