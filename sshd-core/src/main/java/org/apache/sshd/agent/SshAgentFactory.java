@@ -21,6 +21,7 @@ package org.apache.sshd.agent;
 import java.io.IOException;
 import java.util.List;
 
+import org.apache.sshd.common.AttributeStore.AttributeKey;
 import org.apache.sshd.common.FactoryManager;
 import org.apache.sshd.common.NamedFactory;
 import org.apache.sshd.common.channel.Channel;
@@ -38,6 +39,12 @@ public interface SshAgentFactory {
     String PROXY_AUTH_CHANNEL_TYPE = "ssh-agent-factory-proxy-auth-channel-type";
     // see also https://tools.ietf.org/html/draft-ietf-secsh-agent-02
     String DEFAULT_PROXY_AUTH_CHANNEL_TYPE = "auth-agent-req@openssh.com";
+
+    /**
+     * Session attribute set on the client once it has requested agent forwarding.
+     * Agent channels opened by the peer are refused unless it is set.
+     */
+    AttributeKey<Boolean> AGENT_FORWARDING_REQUESTED = new AttributeKey<>();
 
     /**
      * The channels are requested by the ssh server when forwarding a client request.

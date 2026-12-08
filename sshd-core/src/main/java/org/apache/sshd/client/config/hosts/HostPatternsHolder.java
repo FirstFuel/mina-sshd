@@ -251,6 +251,8 @@ public abstract class HostPatternsHolder {
                 case '[':
                 case ']':
                 case '.':   // need to escape it
+                case '[':
+                case ']':
                     sb.append('\\').append(ch);
                     break;
                 case SINGLE_CHAR_PATTERN:
@@ -282,6 +284,8 @@ public abstract class HostPatternsHolder {
      *      <LI>Underscore (_)</LI>
      *      <LI>Hyphen (-)</LI>
      *      <LI>Dot (.)</LI>
+     *      <LI>Colon (:) and square brackets ([]) - for IPv6 addresses and
+     *      the {@code [host]:port} notation</LI>
      *      <LI>The {@link #WILDCARD_PATTERN}</LI>
      *      <LI>The {@link #SINGLE_CHAR_PATTERN}</LI>
      * </UL>
@@ -302,7 +306,7 @@ public abstract class HostPatternsHolder {
         if ((ch >= '0') && (ch <= '9')) {
             return true;
         }
-        if ("-_.".indexOf(ch) >= 0) {
+        if ("-_.:[]".indexOf(ch) >= 0) {
             return true;
         }
         return PATTERN_CHARS.indexOf(ch) >= 0;
