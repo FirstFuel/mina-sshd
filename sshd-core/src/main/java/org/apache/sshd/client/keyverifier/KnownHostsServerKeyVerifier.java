@@ -812,7 +812,8 @@ public class KnownHostsServerKeyVerifier
     /**
      * Retrieves the host identities to be used when matching or updating an entry
      * for it - by default returns the reported remote address and the original
-     * connection target host name/address (if same, then only one value is returned)
+     * connection target host name/address (if same, then only one value is returned) -
+     * using the {@code [host]:port} form for a non-default port
      *
      * @param clientSession The {@link ClientSession}
      * @param remoteAddress The remote host address
@@ -827,10 +828,31 @@ public class KnownHostsServerKeyVerifier
          * Instead we use the reported peer address and the original connection target host
          */
         Collection<String> candidates = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-        candidates.add(SshdSocketAddress.toAddressString(remoteAddress));
+        candidates.add(toHostIdentity(remoteAddress));
         SocketAddress connectAddress = clientSession.getConnectAddress();
-        candidates.add(SshdSocketAddress.toAddressString(connectAddress));
+        candidates.add(toHostIdentity(connectAddress));
         return candidates;
+    }
+
+    /**
+     * @param address The {@link SocketAddress}
+     * @return The host name/address - in OpenSSH {@code [host]:port} form if
+     * a non-default port is used, so that a key is bound to the service it was learned for
+     */
+    private static String toHostIdentity(SocketAddress address) {
+        String host = SshdSocketAddress.toAddressString(address);
+        int port = -1;
+        if (address instanceof InetSocketAddress) {
+            port = ((InetSocketAddress) address).getPort();
+        } else if (address instanceof SshdSocketAddress) {
+            port = ((SshdSocketAddress) address).getPort();
+        }
+
+        if ((port <= 0) || (port == SshConfigFileReader.DEFAULT_PORT)) {
+            return host;
+        }
+
+        return "[" + host + "]:" + port;
     }
 
     @Override
