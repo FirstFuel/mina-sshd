@@ -244,9 +244,12 @@ public abstract class HostPatternsHolder {
         boolean negated = false;
         for (int curPos = 0; curPos < pattern.length(); curPos++) {
             char ch = pattern.charAt(curPos);
-            ValidateUtils.checkTrue(isValidPatternChar(ch), "Invalid host pattern char in %s", pattern);
+            // allow the literal characters of the OpenSSH "[host]:port" notation
+            ValidateUtils.checkTrue(isValidPatternChar(ch) || ("[]:".indexOf(ch) >= 0), "Invalid host pattern char in %s", pattern);
 
             switch(ch) {
+                case '[':
+                case ']':
                 case '.':   // need to escape it
                     sb.append('\\').append(ch);
                     break;

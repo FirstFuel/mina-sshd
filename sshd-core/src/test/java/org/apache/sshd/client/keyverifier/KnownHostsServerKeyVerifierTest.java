@@ -40,6 +40,7 @@ import org.apache.sshd.client.config.hosts.KnownHostHashValue;
 import org.apache.sshd.client.keyverifier.KnownHostsServerKeyVerifier.HostEntryPair;
 import org.apache.sshd.client.session.ClientSession;
 import org.apache.sshd.common.NamedFactory;
+import org.apache.sshd.common.config.SshConfigFileReader;
 import org.apache.sshd.common.config.keys.AuthorizedKeyEntry;
 import org.apache.sshd.common.config.keys.KeyUtils;
 import org.apache.sshd.common.config.keys.PublicKeyEntry;
@@ -206,7 +207,7 @@ public class KnownHostsServerKeyVerifierTest extends BaseTestSupport {
             KnownHostEntry entry = hostsEntries.get(host);
             outputDebugMessage("Write host=%s", entry);
 
-            SocketAddress address = new SshdSocketAddress(host, 7365);
+            SocketAddress address = new SshdSocketAddress(host, SshConfigFileReader.DEFAULT_PORT);
             Mockito.when(session.getConnectAddress()).thenReturn(address);
             assertTrue("Failed to validate server=" + entry, verifier.verifyServerKey(session, address, serverKey));
         }
@@ -226,7 +227,7 @@ public class KnownHostsServerKeyVerifierTest extends BaseTestSupport {
             KnownHostEntry entry = hostsEntries.get(host);
             outputDebugMessage("Re-validate host=%s", entry);
 
-            SocketAddress address = new SshdSocketAddress(host, 7365);
+            SocketAddress address = new SshdSocketAddress(host, SshConfigFileReader.DEFAULT_PORT);
             Mockito.when(session.getConnectAddress()).thenReturn(address);
             assertTrue("Failed to re-validate server=" + entry, verifier.verifyServerKey(session, address, serverKey));
         }
@@ -319,9 +320,62 @@ public class KnownHostsServerKeyVerifierTest extends BaseTestSupport {
         return file;
     }
 
+    @Test
+    public void testNonDefaultPortKeyBoundToPort() throws Exception {
+        for (boolean hashed : new boolean[] {false, true}) {
+            Path path = getKnownHostCopyPath();
+            Files.deleteIfExists(path);
+
+            // accept only the 1st unknown server
+            final AtomicInteger delegateCount = new AtomicInteger(0);
+            ServerKeyVerifier delegate = (clientSession, remoteAddress, serverKey) -> delegateCount.incrementAndGet() == 1;
+            ServerKeyVerifier verifier = new KnownHostsServerKeyVerifier(delegate, path) {
+                @Override
+                protected NamedFactory<Mac> getHostValueDigester(ClientSession clientSession, SocketAddress remoteAddress, String hostIdentity) {
+                    return hashed ? KnownHostHashValue.DEFAULT_DIGEST : null;
+                }
+            };
+
+            Map.Entry<String, PublicKey> ke = HOST_KEYS.entrySet().iterator().next();
+            String host = ke.getKey();
+            PublicKey serverKey = ke.getValue();
+            assertTrue("Failed to accept unknown server on port 2222", invokeVerifier(verifier, host, 2222, serverKey));
+
+            Collection<KnownHostEntry> entries = KnownHostEntry.readKnownHostEntries(path);
+            assertEquals("Mismatched number of written entries", 1, entries.size());
+            KnownHostEntry written = entries.iterator().next();
+            assertTrue("Entry not bound to port: " + written, written.isHostMatch("[" + host + "]:2222"));
+            assertFalse("Entry not bound to port: " + written, written.isHostMatch(host));
+            if (!hashed) {
+                assertTrue("Unexpected entry format: " + written, written.getConfigLine().startsWith("[" + host + "]:2222 "));
+            }
+
+            assertTrue("Failed to re-validate server on port 2222", invokeVerifier(verifier, host, 2222, serverKey));
+            assertEquals("Unexpected delegate invocation for known server", 1, delegateCount.get());
+
+            for (int port : new int[] {SshConfigFileReader.DEFAULT_PORT, 2223}) {
+                assertFalse("Unexpected acceptance on port " + port, invokeVerifier(verifier, host, port, serverKey));
+            }
+            assertEquals("Other ports not treated as unknown", 3, delegateCount.get());
+        }
+
+        // port-less entries must not be valid for a non-default port
+        ServerKeyVerifier verifier = new KnownHostsServerKeyVerifier(RejectAllServerKeyVerifier.INSTANCE, createKnownHostsCopy());
+        for (Map.Entry<String, PublicKey> ke : HOST_KEYS.entrySet()) {
+            assertFalse("Unexpected acceptance of " + ke.getKey(), invokeVerifier(verifier, ke.getKey(), 2222, ke.getValue()));
+        }
+    }
+
     private boolean invokeVerifier(ServerKeyVerifier verifier, String host, PublicKey serverKey) {
-        SocketAddress address = new SshdSocketAddress(host, 7365);
+        return invokeVerifier(verifier, host, SshConfigFileReader.DEFAULT_PORT, serverKey);
+    }
+
+    private boolean invokeVerifier(ServerKeyVerifier verifier, String host, int port, PublicKey serverKey) {
+        SocketAddress address = new SshdSocketAddress(host, port);
         ClientSession session = Mockito.mock(ClientSession.class);
+        ClientFactoryManager manager = Mockito.mock(ClientFactoryManager.class);
+        Mockito.when(manager.getRandomFactory()).thenReturn(JceRandomFactory.INSTANCE);
+        Mockito.when(session.getFactoryManager()).thenReturn(manager);
         Mockito.when(session.getConnectAddress()).thenReturn(address);
         Mockito.when(session.toString()).thenReturn(getCurrentTestName() + "[" + host + "]");
         return verifier.verifyServerKey(session, address, serverKey);
