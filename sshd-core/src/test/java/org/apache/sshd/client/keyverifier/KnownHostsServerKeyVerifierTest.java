@@ -319,7 +319,7 @@ public class KnownHostsServerKeyVerifierTest extends BaseTestSupport {
     }
 
     @Test
-    public void testWriteHashedHostValuesForMultipleIdentities() throws Exception {
+    public void testWriteHashedConnectHostWithDistinctRemoteAddress() throws Exception {
         Path path = getKnownHostCopyPath();
         Files.deleteIfExists(path);
 
@@ -358,9 +358,11 @@ public class KnownHostsServerKeyVerifierTest extends BaseTestSupport {
         assertEquals("Mismatched delegate invocations", 1, delegateCount.get());
 
         Collection<KnownHostEntry> entries = KnownHostEntry.readKnownHostEntries(path);
-        assertEquals("Mismatched written entries: " + entries, 2, entries.size());
+        assertEquals("Mismatched written entries: " + entries, 1, entries.size());
         for (KnownHostEntry entry : entries) {
             assertNotNull("No hashing for entry=" + entry, entry.getHashedEntry());
+            assertTrue("Connect host not recorded", entry.isHostMatch("host.example"));
+            assertFalse("Remote address recorded", entry.isHostMatch("192.0.2.1"));
         }
 
         assertTrue("Failed to re-validate host", verifier.verifyServerKey(session, remoteAddress, firstKey));
@@ -399,6 +401,26 @@ public class KnownHostsServerKeyVerifierTest extends BaseTestSupport {
     }
 
     @Test
+    public void testUnsavedHostKeyDoesNotVouchForOtherHostsOfSameAddress() throws Exception {
+        Path path = getKnownHostCopyPath();
+        Files.deleteIfExists(path);
+        AtomicInteger delegateCount = new AtomicInteger(0);
+        KnownHostsServerKeyVerifier verifier = new KnownHostsServerKeyVerifier(
+                (session, address, key) -> delegateCount.incrementAndGet() == 1, path) {
+            @Override
+            protected KnownHostEntry updateKnownHostsFile(
+                    ClientSession session, SocketAddress address, PublicKey key,
+                    Path file, Collection<HostEntryPair> knownHosts) throws Exception {
+                throw new IOException("Simulated update failure");
+            }
+        };
+        PublicKey key = Utils.generateKeyPair(KeyUtils.RSA_ALGORITHM, 1024).getPublic();
+        assertTrue("First host not accepted", invokeVerifier(verifier, "attacker.example.com", "10.10.10.10", key));
+        assertFalse("Other host vouched for by address", invokeVerifier(verifier, "victim.example.com", "10.10.10.10", key));
+        assertEquals("Delegate not consulted for other host", 2, delegateCount.get());
+    }
+
+    @Test
     public void testIncompleteFileRejectsUnsavedHostKey() throws Exception {
         Path path = getKnownHostCopyPath();
         Files.deleteIfExists(path);
@@ -419,6 +441,53 @@ public class KnownHostsServerKeyVerifierTest extends BaseTestSupport {
         Files.write(path, Collections.singletonList("this is not a valid entry"), StandardCharsets.UTF_8);
         assertFalse("Accepted pinned key with incomplete file", invokeVerifier(verifier, "host.example", key));
         assertEquals("Unexpected delegate invocations", 1, delegateCount.get());
+    }
+
+    @Test
+    public void testAddressEntryDoesNotOverrideConnectHostEntry() throws Exception {
+        PublicKey victimKey = Utils.generateKeyPair(KeyUtils.RSA_ALGORITHM, 1024).getPublic();
+        PublicKey attackerKey = Utils.generateKeyPair(KeyUtils.RSA_ALGORITHM, 1024).getPublic();
+        String victimLine = "victim.example.com " + PublicKeyEntry.toString(victimKey);
+        String attackerLine = "10.10.10.10,attacker.example.com " + PublicKeyEntry.toString(attackerKey);
+        Path path = getKnownHostCopyPath();
+        for (List<String> lines : Arrays.asList(Arrays.asList(attackerLine, victimLine), Arrays.asList(victimLine, attackerLine))) {
+            Files.write(path, lines, StandardCharsets.UTF_8);
+            ServerKeyVerifier verifier = new KnownHostsServerKeyVerifier(RejectAllServerKeyVerifier.INSTANCE, path);
+            assertFalse("Address entry overrode host entry: " + lines,
+                    invokeVerifier(verifier, "victim.example.com", "10.10.10.10", attackerKey));
+            assertTrue("Host entry not honored: " + lines,
+                    invokeVerifier(verifier, "victim.example.com", "10.10.10.10", victimKey));
+        }
+    }
+
+    @Test
+    public void testRevokedAddressEntryRejected() throws Exception {
+        PublicKey key = Utils.generateKeyPair(KeyUtils.RSA_ALGORITHM, 1024).getPublic();
+        Path path = getKnownHostCopyPath();
+        Files.write(path, Arrays.asList(
+                "victim.example.com " + PublicKeyEntry.toString(key),
+                "@revoked 10.10.10.10 " + PublicKeyEntry.toString(key)), StandardCharsets.UTF_8);
+        ServerKeyVerifier verifier = new KnownHostsServerKeyVerifier(AcceptAllServerKeyVerifier.INSTANCE, path);
+        assertFalse("Revoked key accepted", invokeVerifier(verifier, "victim.example.com", "10.10.10.10", key));
+    }
+
+    @Test
+    public void testNewEntryDoesNotVouchForOtherHostsOfSameAddress() throws Exception {
+        PublicKey key = Utils.generateKeyPair(KeyUtils.RSA_ALGORITHM, 1024).getPublic();
+        Path path = getKnownHostCopyPath();
+        Files.deleteIfExists(path);
+
+        final AtomicInteger delegateCount = new AtomicInteger(0);
+        ServerKeyVerifier delegate = (clientSession, remoteAddress, serverKey) -> delegateCount.incrementAndGet() == 1;
+        ServerKeyVerifier verifier = new KnownHostsServerKeyVerifier(delegate, path);
+        assertTrue("First host not accepted", invokeVerifier(verifier, "attacker.example.com", "10.10.10.10", key));
+        assertEquals("Mismatched recorded entries",
+                Collections.singletonList("attacker.example.com " + PublicKeyEntry.toString(key)),
+                Files.readAllLines(path, StandardCharsets.UTF_8));
+
+        assertFalse("Other host vouched for by address",
+                invokeVerifier(verifier, "victim.example.com", "10.10.10.10", key));
+        assertEquals("Delegate not consulted for other host", 2, delegateCount.get());
     }
 
     @Test
@@ -693,6 +762,13 @@ public class KnownHostsServerKeyVerifierTest extends BaseTestSupport {
         Mockito.when(session.getConnectAddress()).thenReturn(address);
         Mockito.when(session.toString()).thenReturn(getCurrentTestName() + "[" + host + "]");
         return verifier.verifyServerKey(session, address, serverKey);
+    }
+
+    private boolean invokeVerifier(ServerKeyVerifier verifier, String connectHost, String remoteHost, PublicKey serverKey) {
+        ClientSession session = Mockito.mock(ClientSession.class);
+        Mockito.when(session.getConnectAddress()).thenReturn(new SshdSocketAddress(connectHost, SshConfigFileReader.DEFAULT_PORT));
+        Mockito.when(session.toString()).thenReturn(getCurrentTestName() + "[" + connectHost + "@" + remoteHost + "]");
+        return verifier.verifyServerKey(session, new SshdSocketAddress(remoteHost, SshConfigFileReader.DEFAULT_PORT), serverKey);
     }
 
     private static Map<String, KnownHostEntry> loadEntries(Path file) throws IOException {
