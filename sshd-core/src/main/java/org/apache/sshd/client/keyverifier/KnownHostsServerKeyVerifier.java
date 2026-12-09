@@ -255,7 +255,20 @@ public class KnownHostsServerKeyVerifier
 
     protected boolean acceptKnownHostEntries(
             ClientSession clientSession, SocketAddress remoteAddress, PublicKey serverKey, Collection<HostEntryPair> knownHosts) {
-        // TODO allow for several candidates and check if ANY of them matches the key and has 'revoked' marker
+        // reject a revoked key regardless of which host identity its entry matches
+        Collection<String> candidates = GenericUtils.isEmpty(knownHosts)
+                ? null : resolveHostNetworkIdentities(clientSession, remoteAddress);
+        for (HostEntryPair pair : GenericUtils.isEmpty(candidates) ? Collections.<HostEntryPair>emptyList() : knownHosts) {
+            KnownHostEntry entry = pair.getHostEntry();
+            if ("revoked".equals(entry.getMarker()) && KeyUtils.compareKeys(pair.getServerKey(), serverKey)) {
+                for (String host : candidates) {
+                    if (entry.isHostMatch(host)) {
+                        return acceptKnownHostEntry(clientSession, remoteAddress, serverKey, entry);
+                    }
+                }
+            }
+        }
+
         HostEntryPair match = findKnownHostEntry(clientSession, remoteAddress, knownHosts);
         if (match == null) {
             return acceptUnknownHostKey(clientSession, remoteAddress, serverKey);
@@ -500,9 +513,24 @@ public class KnownHostsServerKeyVerifier
             return null;
         }
 
-        for (HostEntryPair match : knownHosts) {
-            KnownHostEntry entry = match.getHostEntry();
-            for (String host : candidates) {
+        /*
+         * The entries of the host we were asked to connect to take precedence - entries matching
+         * only another identity (e.g., the peer address) are used only if it has none. Otherwise a
+         * key recorded for some address could override the target's own entry if it resolves there.
+         */
+        String connectHost = SshdSocketAddress.toAddressString(clientSession.getConnectAddress());
+        List<String> hosts = new ArrayList<>(candidates.size());
+        for (String host : candidates) {
+            if ((connectHost != null) && connectHost.equalsIgnoreCase(host)) {
+                hosts.add(0, host);
+            } else {
+                hosts.add(host);
+            }
+        }
+
+        for (String host : hosts) {
+            for (HostEntryPair match : knownHosts) {
+                KnownHostEntry entry = match.getHostEntry();
                 try {
                     if (entry.isHostMatch(host)) {
                         if (log.isDebugEnabled()) {
@@ -661,14 +689,21 @@ public class KnownHostsServerKeyVerifier
      * @return The {@link KnownHostEntry} to use - if {@code null} then entry is
      * not updated in the file
      * @throws Exception If failed to generate the entry - e.g. failed to hash
-     * @see #resolveHostNetworkIdentities(ClientSession, SocketAddress)
+     * @see ClientSession#getConnectAddress()
      * @see KnownHostEntry#getConfigLine()
      */
     protected KnownHostEntry prepareKnownHostEntry(ClientSession clientSession, SocketAddress remoteAddress, PublicKey serverKey) throws Exception {
-        Collection<String> patterns = resolveHostNetworkIdentities(clientSession, remoteAddress);
-        if (GenericUtils.isEmpty(patterns)) {
+        /*
+         * Record only the host we were asked to connect to - recording the peer address as well
+         * would let this key later vouch for any other host name that resolves to that address
+         */
+        SocketAddress connectAddress = clientSession.getConnectAddress();
+        String connectHost = SshdSocketAddress.toAddressString((connectAddress == null) ? remoteAddress : connectAddress);
+        if (GenericUtils.isEmpty(connectHost)) {
             return null;
         }
+
+        Collection<String> patterns = Collections.singletonList(connectHost);
 
         StringBuilder sb = new StringBuilder(Byte.MAX_VALUE);
         Random rnd = null;
