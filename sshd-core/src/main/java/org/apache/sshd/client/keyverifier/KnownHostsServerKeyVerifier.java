@@ -35,8 +35,10 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.apache.sshd.client.config.hosts.KnownHostEntry;
@@ -120,6 +122,8 @@ public class KnownHostsServerKeyVerifier
     private final AtomicReference<Collection<HostEntryPair>> keysHolder =
             new AtomicReference<>(Collections.emptyList());
     private ModifiedServerKeyAcceptor modKeyAcceptor;
+    // accepted keys that could not be saved in the known hosts file - keyed by host identity
+    private final Map<String, PublicKey> unsavedKeys = new ConcurrentSkipListMap<>(String.CASE_INSENSITIVE_ORDER);
 
     public KnownHostsServerKeyVerifier(ServerKeyVerifier delegate, Path file) {
         this(delegate, file, IoUtils.EMPTY_LINK_OPTIONS);
@@ -548,7 +552,8 @@ public class KnownHostsServerKeyVerifier
     /**
      * Invoked if none of the known hosts matches the current one - by default invokes the delegate.
      * If the delegate accepts the key, then it is <U>appended</U> to the currently monitored entries
-     * and the file is updated
+     * and the file is updated. If the file cannot be updated, then the accepted key is kept
+     * pinned in memory so that a different key is not accepted later on for the same host.
      *
      * @param clientSession The {@link ClientSession}
      * @param remoteAddress The remote host address
@@ -563,6 +568,27 @@ public class KnownHostsServerKeyVerifier
                       clientSession, remoteAddress, KeyUtils.getFingerPrint(serverKey));
         }
 
+        // check if a previously accepted key could not be saved and was pinned in memory instead
+        if (!unsavedKeys.isEmpty()) {
+            Collection<String> identities = resolveHostNetworkIdentities(clientSession, remoteAddress);
+            for (String hostIdentity : (identities == null) ? Collections.<String>emptyList() : identities) {
+                PublicKey pinned = GenericUtils.isEmpty(hostIdentity) ? null : unsavedKeys.get(hostIdentity);
+                if (pinned == null) {
+                    continue;
+                }
+
+                if (KeyUtils.compareKeys(pinned, serverKey)) {
+                    return true;
+                }
+
+                log.warn("acceptUnknownHostKey({})[{}] mismatched keys presented for unsaved host={}: expected={}-{}, actual={}-{}",
+                         clientSession, remoteAddress, hostIdentity,
+                         KeyUtils.getKeyType(pinned), KeyUtils.getFingerPrint(pinned),
+                         KeyUtils.getKeyType(serverKey), KeyUtils.getFingerPrint(serverKey));
+                return false;
+            }
+        }
+
         if (delegate.verifyServerKey(clientSession, remoteAddress, serverKey)) {
             Path file = getPath();
             Collection<HostEntryPair> keys = getLoadedHostsEntries();
@@ -570,12 +596,50 @@ public class KnownHostsServerKeyVerifier
                 updateKnownHostsFile(clientSession, remoteAddress, serverKey, file, keys);
             } catch (Throwable t) {
                 handleKnownHostsFileUpdateFailure(clientSession, remoteAddress, serverKey, file, keys, t);
+                return pinUnsavedHostKey(clientSession, remoteAddress, serverKey);
             }
 
             return true;
         }
 
         return false;
+    }
+
+    /**
+     * Keeps an accepted key that could not be saved pinned in memory, so that a
+     * different key presented later on for the same host is not accepted
+     *
+     * @param clientSession The {@link ClientSession}
+     * @param remoteAddress The remote host address
+     * @param serverKey The accepted server {@link PublicKey}
+     * @return {@code true} if the key was pinned - {@code false} if it could not be
+     * pinned and therefore should be rejected
+     */
+    private boolean pinUnsavedHostKey(ClientSession clientSession, SocketAddress remoteAddress, PublicKey serverKey) {
+        Collection<String> identities;
+        try {
+            identities = resolveHostNetworkIdentities(clientSession, remoteAddress);
+        } catch (RuntimeException e) {
+            log.warn("acceptUnknownHostKey({})[{}] failed ({}) to resolve host identities: {}",
+                     clientSession, remoteAddress, e.getClass().getSimpleName(), e.getMessage());
+            identities = null;
+        }
+
+        boolean pinned = false;
+        if (identities != null) {
+            for (String hostIdentity : identities) {
+                if (!GenericUtils.isEmpty(hostIdentity)) {
+                    unsavedKeys.putIfAbsent(hostIdentity, serverKey);
+                    pinned = true;
+                }
+            }
+        }
+
+        if (!pinned) {
+            log.warn("acceptUnknownHostKey({})[{}] rejecting key={}-{} since it could be neither saved nor pinned",
+                     clientSession, remoteAddress, KeyUtils.getKeyType(serverKey), KeyUtils.getFingerPrint(serverKey));
+        }
+        return pinned;
     }
 
     /**
@@ -653,7 +717,11 @@ public class KnownHostsServerKeyVerifier
 
     /**
      * Invoked by {@link #updateKnownHostsFile(ClientSession, SocketAddress, PublicKey, Path, Collection)}
-     * in order to generate the host entry to be written
+     * in order to generate the host entry to be written. Since a hashed host value
+     * must be the only host pattern of its line, each hashed identity is written
+     * on a separate line (as is done by OpenSSH), in which case the entry's
+     * {@link KnownHostEntry#getConfigLine() config line} contains all the generated
+     * lines and the entry itself reflects the first one.
      *
      * @param clientSession The {@link ClientSession}
      * @param remoteAddress The remote host address
@@ -670,13 +738,11 @@ public class KnownHostsServerKeyVerifier
             return null;
         }
 
+        String keyData = PublicKeyEntry.appendPublicKeyEntry(new StringBuilder(Byte.MAX_VALUE), serverKey).toString();
+        List<String> hashedLines = new ArrayList<>(patterns.size());
         StringBuilder sb = new StringBuilder(Byte.MAX_VALUE);
         Random rnd = null;
         for (String hostIdentity : patterns) {
-            if (sb.length() > 0) {
-                sb.append(',');
-            }
-
             NamedFactory<Mac> digester = getHostValueDigester(clientSession, remoteAddress, hostIdentity);
             if (digester != null) {
                 if (rnd == null) {
@@ -693,14 +759,34 @@ public class KnownHostsServerKeyVerifier
                 rnd.fill(salt);
 
                 byte[] digestValue = KnownHostHashValue.calculateHashValue(hostIdentity, mac, salt);
-                KnownHostHashValue.append(sb, digester, salt, digestValue);
+                // a hashed value must be the only host pattern of its line
+                StringBuilder hashedLine = KnownHostHashValue.append(new StringBuilder(Byte.MAX_VALUE), digester, salt, digestValue);
+                hashedLines.add(hashedLine.append(' ').append(keyData).toString());
             } else {
+                if (sb.length() > 0) {
+                    sb.append(',');
+                }
                 sb.append(hostIdentity);
             }
         }
 
-        PublicKeyEntry.appendPublicKeyEntry(sb.append(' '), serverKey);
-        return KnownHostEntry.parseKnownHostEntry(sb.toString());
+        List<String> lines = new ArrayList<>(hashedLines.size() + 1);
+        if (sb.length() > 0) {
+            lines.add(sb.append(' ').append(keyData).toString());
+        }
+        lines.addAll(hashedLines);
+
+        KnownHostEntry entry = null;
+        for (String line : lines) {
+            KnownHostEntry lineEntry = KnownHostEntry.parseKnownHostEntry(line);  // validate each generated line
+            if (entry == null) {
+                entry = lineEntry;
+            }
+        }
+
+        // if more than one line was generated, the config line holds all of them
+        entry.setConfigLine(String.join(IoUtils.EOL, lines));
+        return entry;
     }
 
     /**
