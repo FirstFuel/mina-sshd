@@ -38,7 +38,6 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
-import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.apache.sshd.client.config.hosts.KnownHostEntry;
@@ -276,27 +275,41 @@ public class KnownHostsServerKeyVerifier
 
     protected boolean acceptKnownHostEntries(
             ClientSession clientSession, SocketAddress remoteAddress, PublicKey serverKey, Collection<HostEntryPair> knownHosts) {
-        /*
-         * Check ALL the entries matching the host: reject if ANY of them is a revoked
-         * entry for the presented key, and use only non-marker entries as candidate
-         * host keys (e.g., '@cert-authority' keys are not host keys)
-         */
-        HostEntryPair match = null;
-        for (HostEntryPair candidate : findKnownHostEntries(clientSession, remoteAddress, knownHosts)) {
-            String marker = candidate.getHostEntry().getMarker();
-            boolean sameKey = KeyUtils.compareKeys(candidate.getServerKey(), serverKey);
-            if ("revoked".equalsIgnoreCase(marker)) {
-                if (sameKey) {
-                    log.debug("acceptKnownHostEntries({})[{}] key={}-{} marked as {}",
-                              clientSession, remoteAddress, KeyUtils.getKeyType(serverKey), KeyUtils.getFingerPrint(serverKey), marker);
-                    return false;
+        // reject a revoked key regardless of which host identity its entry matches
+        Collection<String> candidates = GenericUtils.isEmpty(knownHosts)
+                ? null : new ArrayList<>(resolveHostNetworkIdentities(clientSession, remoteAddress));
+        if (!GenericUtils.isEmpty(candidates)) {
+            candidates.add(SshdSocketAddress.toAddressString(clientSession.getConnectAddress()));
+            candidates.add(SshdSocketAddress.toAddressString(remoteAddress));
+        }
+        for (HostEntryPair pair : GenericUtils.isEmpty(candidates) ? Collections.<HostEntryPair>emptyList() : knownHosts) {
+            KnownHostEntry entry = pair.getHostEntry();
+            if ("revoked".equalsIgnoreCase(entry.getMarker()) && KeyUtils.compareKeys(pair.getServerKey(), serverKey)) {
+                for (String host : candidates) {
+                    if (!GenericUtils.isEmpty(host)) {
+                        try {
+                            if (entry.isHostMatch(host)) {
+                                return false;
+                            }
+                        } catch (RuntimeException | Error e) {
+                            log.warn("acceptKnownHostEntries({})[{}] failed ({}) to check revoked host={}: {}",
+                                     clientSession, remoteAddress, e.getClass().getSimpleName(), host, e.getMessage());
+                        }
+                    }
                 }
-            } else if (GenericUtils.isEmpty(marker)
-                    && ((match == null) || (sameKey && (!KeyUtils.compareKeys(match.getServerKey(), serverKey))))) {
-                match = candidate;
             }
         }
 
+        HostEntryPair match = null;
+        List<HostEntryPair> matches = findPreferredKnownHostEntries(clientSession, remoteAddress, knownHosts);
+        for (HostEntryPair candidate : matches) {
+            if (match == null || KeyUtils.compareKeys(candidate.getServerKey(), serverKey)) {
+                match = candidate;
+            }
+            if (KeyUtils.compareKeys(candidate.getServerKey(), serverKey)) {
+                break;
+            }
+        }
         if (match == null) {
             return acceptUnknownHostKey(clientSession, remoteAddress, serverKey);
         }
@@ -530,6 +543,24 @@ public class KnownHostsServerKeyVerifier
         return GenericUtils.isEmpty(matches) ? null : matches.get(0);
     }
 
+    private List<HostEntryPair> findPreferredKnownHostEntries(
+            ClientSession clientSession, SocketAddress remoteAddress, Collection<HostEntryPair> knownHosts) {
+        for (String host : resolveHostNetworkIdentities(clientSession, remoteAddress)) {
+            List<HostEntryPair> matches = new ArrayList<>();
+            for (HostEntryPair match : findKnownHostEntries(
+                    clientSession, remoteAddress, knownHosts, Collections.singletonList(host))) {
+                if (!GenericUtils.isEmpty(match.getHostEntry().getMarker())) {
+                    continue;
+                }
+                matches.add(match);
+            }
+            if (!GenericUtils.isEmpty(matches)) {
+                return matches;
+            }
+        }
+        return Collections.emptyList();
+    }
+
     /**
      * @param clientSession The {@link ClientSession}
      * @param remoteAddress The remote host address
@@ -753,14 +784,21 @@ public class KnownHostsServerKeyVerifier
      * @return The {@link KnownHostEntry} to use - if {@code null} then entry is
      * not updated in the file
      * @throws Exception If failed to generate the entry - e.g. failed to hash
-     * @see #resolveHostNetworkIdentities(ClientSession, SocketAddress)
+     * @see ClientSession#getConnectAddress()
      * @see KnownHostEntry#getConfigLine()
      */
     protected KnownHostEntry prepareKnownHostEntry(ClientSession clientSession, SocketAddress remoteAddress, PublicKey serverKey) throws Exception {
-        Collection<String> patterns = resolveHostNetworkIdentities(clientSession, remoteAddress);
-        if (GenericUtils.isEmpty(patterns)) {
+        /*
+         * Record only the host we were asked to connect to - recording the peer address as well
+         * would let this key later vouch for any other host name that resolves to that address
+         */
+        SocketAddress connectAddress = clientSession.getConnectAddress();
+        String connectHost = toHostIdentity((connectAddress == null) ? remoteAddress : connectAddress);
+        if (GenericUtils.isEmpty(connectHost)) {
             return null;
         }
+
+        Collection<String> patterns = Collections.singletonList(connectHost);
 
         StringBuilder sb = new StringBuilder(Byte.MAX_VALUE);
         Random rnd = null;
@@ -827,10 +865,17 @@ public class KnownHostsServerKeyVerifier
          * NOTE !!! we do not resolve the fully-qualified name to avoid long DNS timeouts.
          * Instead we use the reported peer address and the original connection target host
          */
-        Collection<String> candidates = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-        candidates.add(toHostIdentity(remoteAddress));
+        Collection<String> candidates = new ArrayList<>(2);
         SocketAddress connectAddress = clientSession.getConnectAddress();
-        candidates.add(toHostIdentity(connectAddress));
+        String connectIdentity = toHostIdentity(connectAddress);
+        if (!GenericUtils.isEmpty(connectIdentity)) {
+            candidates.add(connectIdentity);
+        }
+        String remoteIdentity = toHostIdentity(remoteAddress);
+        if (!GenericUtils.isEmpty(remoteIdentity)
+                && ((GenericUtils.isEmpty(candidates)) || !remoteIdentity.equalsIgnoreCase(candidates.iterator().next()))) {
+            candidates.add(remoteIdentity);
+        }
         return candidates;
     }
 
