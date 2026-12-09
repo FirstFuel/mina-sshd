@@ -69,6 +69,9 @@ import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 
 import org.apache.sshd.client.SshClient;
+import org.apache.sshd.client.keyverifier.DefaultKnownHostsServerKeyVerifier;
+import org.apache.sshd.client.keyverifier.RejectAllServerKeyVerifier;
+import org.apache.sshd.client.keyverifier.ServerKeyVerifier;
 import org.apache.sshd.client.session.ClientSession;
 import org.apache.sshd.client.subsystem.sftp.SftpClient.Attributes;
 import org.apache.sshd.common.PropertyResolver;
@@ -76,6 +79,8 @@ import org.apache.sshd.common.PropertyResolverUtils;
 import org.apache.sshd.common.SshException;
 import org.apache.sshd.common.config.SshConfigFileReader;
 import org.apache.sshd.common.io.IoSession;
+import org.apache.sshd.common.session.Session;
+import org.apache.sshd.common.session.SessionListener;
 import org.apache.sshd.common.subsystem.sftp.SftpConstants;
 import org.apache.sshd.common.subsystem.sftp.SftpException;
 import org.apache.sshd.common.util.GenericUtils;
@@ -115,6 +120,17 @@ public class SftpFileSystemProvider extends FileSystemProvider {
      */
     public static final String VERSION_PARAM = "version";
 
+    /**
+     * Environment key for {@link #newFileSystem(URI, Map)} whose value is the
+     * {@link ServerKeyVerifier} to apply to the new session <U>before</U> the
+     * key exchange, replacing the default one. If not set, a provider that
+     * created its own {@link SshClient} accepts only server keys already listed
+     * in the default {@code known_hosts} file. <B>Note:</B> only supported if
+     * the provider created its own {@link SshClient} - otherwise the server key
+     * verifier of the provided client must be used.
+     */
+    public static final String SERVER_KEY_VERIFIER_PROP_NAME = "sftp-fs-server-key-verifier";
+
     public static final Set<Class<? extends FileAttributeView>> UNIVERSAL_SUPPORTED_VIEWS =
             Collections.unmodifiableSet(GenericUtils.asSet(
                     PosixFileAttributeView.class,
@@ -125,6 +141,7 @@ public class SftpFileSystemProvider extends FileSystemProvider {
     protected final Logger log;
 
     private final SshClient client;
+    private final boolean ownClient;
     private final SftpVersionSelector selector;
     private final Map<String, SftpFileSystem> fileSystems = new HashMap<>();
 
@@ -149,9 +166,12 @@ public class SftpFileSystemProvider extends FileSystemProvider {
     public SftpFileSystemProvider(SshClient client, SftpVersionSelector selector) {
         this.log = LoggerFactory.getLogger(getClass());
         this.selector = selector;
+        this.ownClient = client == null;
         if (client == null) {
             // TODO: make this configurable using system properties
             client = SshClient.setUpDefaultClient();
+            // Fail closed - accept only server keys already listed in the default known hosts file
+            client.setServerKeyVerifier(new DefaultKnownHostsServerKeyVerifier(RejectAllServerKeyVerifier.INSTANCE));
             client.start();
         }
         this.client = client;
@@ -184,6 +204,19 @@ public class SftpFileSystemProvider extends FileSystemProvider {
         Map<String, Object> params = resolveFileSystemParameters(env, parseURIParameters(uri));
         PropertyResolver resolver = PropertyResolverUtils.toPropertyResolver(params);
         SftpVersionSelector selector = resolveSftpVersionSelector(uri, getSftpVersionSelector(), resolver);
+        Object verifier = params.get(SERVER_KEY_VERIFIER_PROP_NAME);
+        SessionListener verifierSetter = null;
+        if (verifier != null) {
+            ValidateUtils.checkTrue(verifier instanceof ServerKeyVerifier, "Not a server key verifier: %s", verifier);
+            ValidateUtils.checkTrue(ownClient, "%s requires the provider's own client", SERVER_KEY_VERIFIER_PROP_NAME);
+            // Invoked by the session constructor - i.e., before the key exchange starts
+            verifierSetter = new SessionListener() {
+                @Override
+                public void sessionCreated(Session s) {
+                    ((ClientSession) s).setServerKeyVerifier((ServerKeyVerifier) verifier);
+                }
+            };
+        }
 
         SftpFileSystem fileSystem;
         synchronized (fileSystems) {
@@ -194,9 +227,18 @@ public class SftpFileSystemProvider extends FileSystemProvider {
             // TODO try and find a way to avoid doing this while locking the file systems cache
             ClientSession session = null;
             try {
-                session = client.connect(username, host, port)
-                        .verify(PropertyResolverUtils.getLongProperty(resolver, CONNECT_TIME_PROP_NAME, DEFAULT_CONNECT_TIME))
-                        .getSession();
+                if (verifierSetter != null) {
+                    client.addSessionListener(verifierSetter);
+                }
+                try {
+                    session = client.connect(username, host, port)
+                            .verify(PropertyResolverUtils.getLongProperty(resolver, CONNECT_TIME_PROP_NAME, DEFAULT_CONNECT_TIME))
+                            .getSession();
+                } finally {
+                    if (verifierSetter != null) {
+                        client.removeSessionListener(verifierSetter);
+                    }
+                }
                 if (GenericUtils.size(params) > 0) {
                     for (Map.Entry<String, ?> pe : params.entrySet()) {
                         String key = pe.getKey();
