@@ -405,8 +405,8 @@ public class KnownHostsServerKeyVerifierTest extends BaseTestSupport {
         Path path = getKnownHostCopyPath();
         Files.deleteIfExists(path);
         AtomicInteger delegateCount = new AtomicInteger(0);
-        KnownHostsServerKeyVerifier verifier = new KnownHostsServerKeyVerifier(
-                (session, address, key) -> delegateCount.incrementAndGet() == 1, path) {
+        ServerKeyVerifier delegate = (session, address, key) -> delegateCount.incrementAndGet() == 1;
+        KnownHostsServerKeyVerifier verifier = new KnownHostsServerKeyVerifier(delegate, path) {
             @Override
             protected KnownHostEntry updateKnownHostsFile(
                     ClientSession session, SocketAddress address, PublicKey key,
