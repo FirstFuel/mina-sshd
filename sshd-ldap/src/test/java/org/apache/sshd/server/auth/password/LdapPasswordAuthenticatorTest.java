@@ -76,4 +76,37 @@ public class LdapPasswordAuthenticatorTest extends BaseAuthenticatorTest {
             assertTrue("Failed to authenticate " + username, auth.authenticate(username, password, session));
         }
     }
+
+    @Test   // a wrong password must not match any entry and must be rejected
+    public void testWrongPasswordRejected() throws Exception {
+        LdapPasswordAuthenticator auth = createAuthenticator();
+        ServerSession session = Mockito.mock(ServerSession.class);
+        for (Map.Entry<String, String> ue : usersMap.entrySet()) {
+            String username = ue.getKey();
+            String password = ue.getValue() + "-wrong";
+            outputDebugMessage("Authenticate: user=%s, password=%s", username, password);
+            assertFalse("Unexpected authentication of " + username + " with a wrong password",
+                    auth.authenticate(username, password, session));
+        }
+    }
+
+    @Test   // an unknown user must not match any entry and must be rejected
+    public void testUnknownUserRejected() throws Exception {
+        LdapPasswordAuthenticator auth = createAuthenticator();
+        ServerSession session = Mockito.mock(ServerSession.class);
+        String username = getCurrentTestName() + "-unknown-user";
+        for (String password : usersMap.values()) {
+            assertFalse("Unexpected authentication of unknown user " + username,
+                    auth.authenticate(username, password, session));
+        }
+    }
+
+    private static LdapPasswordAuthenticator createAuthenticator() {
+        Pair<LdapServer, DirectoryService> ldapContext = LDAP_CONTEX_HOLDER.get();
+        LdapPasswordAuthenticator auth = new LdapPasswordAuthenticator();
+        auth.setHost(getHost(ldapContext));
+        auth.setPort(getPort(ldapContext));
+        auth.setBaseDN(BASE_DN_TEST);
+        return auth;
+    }
 }

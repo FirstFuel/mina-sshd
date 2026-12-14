@@ -84,7 +84,7 @@ public class LdapPasswordAuthenticator extends LdapAuthenticator implements Pass
          * accessing the LDAP as the user's account, so the very LDAP query
          * success is enough - provided that it actually matched an entry.
          * Fail closed if the search returned no entry/attributes, otherwise
-         * any password would be accepted (see RAIN-6944).
+         * any password would be accepted.
          */
         return (attrs != null) && (!attrs.isEmpty());
     }

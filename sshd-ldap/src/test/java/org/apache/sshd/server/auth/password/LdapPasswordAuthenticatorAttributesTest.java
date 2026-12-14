@@ -22,13 +22,15 @@ package org.apache.sshd.server.auth.password;
 import java.util.Collections;
 import java.util.Map;
 
+import javax.naming.Context;
+
 import org.apache.sshd.server.session.ServerSession;
 import org.junit.Assert;
 import org.junit.Test;
 
 /**
  * Verifies that {@link LdapPasswordAuthenticator} fails closed when the
- * LDAP search did not match any entry (RAIN-6944).
+ * LDAP search did not match any entry.
  */
 public class LdapPasswordAuthenticatorAttributesTest {
     private final LdapPasswordAuthenticator auth = new LdapPasswordAuthenticator();
@@ -51,6 +53,13 @@ public class LdapPasswordAuthenticatorAttributesTest {
     public void testMatchedEntryAccepted() {
         Map<String, Object> attrs = Collections.<String, Object>singletonMap("uid", "user");
         Assert.assertTrue("Matched LDAP entry should authenticate",
+                auth.authenticate("user", "password", session, attrs));
+    }
+
+    @Test   // the shape produced by a real search match - only the entry's DN is mapped
+    public void testAuthoritativeOnlyEntryAccepted() {
+        Map<String, Object> attrs = Collections.<String, Object>singletonMap(Context.AUTHORITATIVE, "uid=user,ou=People,dc=sshd,dc=apache,dc=org");
+        Assert.assertTrue("Entry with only its DN mapped should authenticate",
                 auth.authenticate("user", "password", session, attrs));
     }
 }
