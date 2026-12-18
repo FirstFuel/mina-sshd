@@ -483,6 +483,10 @@ configuration keys and values.
 
 **Note**: if **both** options are used then the URI parameters **override** the environment ones
 
+**Note**: unless constructed with an explicit `SshClient`, the provider accepts only server keys already listed in the
+default `known_hosts` file. A different `ServerKeyVerifier` (e.g., a `KnownHostsServerKeyVerifier` for another file) can
+be set via the `SftpFileSystemProvider.SERVER_KEY_VERIFIER_PROP_NAME` environment key
+
 
 ```java
 

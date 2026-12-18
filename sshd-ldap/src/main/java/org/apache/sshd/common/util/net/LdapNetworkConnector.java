@@ -30,6 +30,7 @@ import java.util.Objects;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 
+import javax.naming.CompositeName;
 import javax.naming.Context;
 import javax.naming.NamingEnumeration;
 import javax.naming.NamingException;
@@ -39,6 +40,7 @@ import javax.naming.directory.DirContext;
 import javax.naming.directory.InitialDirContext;
 import javax.naming.directory.SearchControls;
 import javax.naming.directory.SearchResult;
+import javax.naming.ldap.Rdn;
 
 import org.apache.sshd.common.util.GenericUtils;
 import org.apache.sshd.common.util.ValidateUtils;
@@ -370,7 +372,9 @@ public class LdapNetworkConnector<C> extends NetworkConnector {
         String baseDN = resolveBaseDN(queryContext, ldapConfig, username, password);
         String filter = resolveSearchFilter(queryContext, ldapConfig, username, password);
         NamingEnumeration<? extends SearchResult> result =
-                context.search(ValidateUtils.checkNotNullAndNotEmpty(baseDN, "No base DN"),
+                // use a single-component composite name so that JNDI does not re-interpret
+                // the (escaped) DN characters - e.g., '\' or '/' - as composite name syntax
+                context.search(new CompositeName().add(ValidateUtils.checkNotNullAndNotEmpty(baseDN, "No base DN")),
                                ValidateUtils.checkNotNullAndNotEmpty(filter, "No filter"),
                                searchControls);
         try {
@@ -427,7 +431,8 @@ public class LdapNetworkConnector<C> extends NetworkConnector {
         if (!anonymous) {
             Object[] bindParams = {username, password};
             if (!env.containsKey(Context.SECURITY_PRINCIPAL)) {
-                String bindDN = Objects.requireNonNull(bindDNPattern, "No bind DN pattern").format(bindParams);
+                MessageFormat dnPattern = Objects.requireNonNull(bindDNPattern, "No bind DN pattern");
+                String bindDN = dnPattern.format(resolveDNPatternParams(dnPattern, username, password));
                 env.put(Context.SECURITY_PRINCIPAL, ValidateUtils.checkNotNullAndNotEmpty(bindDN, "No bind DN"));
             }
 
@@ -441,13 +446,80 @@ public class LdapNetworkConnector<C> extends NetworkConnector {
     }
 
     protected String resolveBaseDN(C queryContext, Map<?, ?> ldapConfig, String username, String password) throws NamingException {
-        Object[] bindParams = {username, password};
-        return Objects.requireNonNull(baseDNPattern, "No base DN pattern").format(bindParams);
+        MessageFormat dnPattern = Objects.requireNonNull(baseDNPattern, "No base DN pattern");
+        return dnPattern.format(resolveDNPatternParams(dnPattern, username, password));
+    }
+
+    /**
+     * @param dnPattern The pattern used to build a DN (or bind principal)
+     * @param values The values to be placed in the pattern
+     * @return The values escaped as RDN attribute values if the pattern's literal text
+     * contains DN attribute assignments (e.g., {@code uid={0},ou=people}) - otherwise
+     * the values as-is, since the pattern is either made up of placeholders only (e.g.,
+     * the default {@code {0}}) or is not a DN (e.g., {@code {0}@my.domain.com})
+     */
+    protected Object[] resolveDNPatternParams(MessageFormat dnPattern, String... values) {
+        Object[] empty = new Object[values.length];
+        Arrays.fill(empty, "");
+        String literal = dnPattern.format(empty);
+        if (GenericUtils.isEmpty(literal) || (literal.indexOf('=') < 0)) {
+            return values.clone();
+        }
+        return escapeDNValues(values);
     }
 
     protected String resolveSearchFilter(C queryContext, Map<?, ?> ldapConfig, String username, String password) throws NamingException {
-        Object[] bindParams = {username, password};
+        Object[] bindParams = {escapeFilterValue(username), escapeFilterValue(password)};
         return Objects.requireNonNull(searchFilterPattern, "No search filter pattern").format(bindParams);
+    }
+
+    /**
+     * @param values The values to be placed in a DN pattern
+     * @return The values escaped as RDN attribute values (RFC 4514) - {@code null} values are left as-is
+     * @see Rdn#escapeValue(Object)
+     */
+    public static Object[] escapeDNValues(String... values) {
+        Object[] escaped = new Object[values.length];
+        for (int index = 0; index < values.length; index++) {
+            // Rdn#escapeValue does not escape NUL, which RFC 4514 requires to be hex-escaped
+            escaped[index] = (values[index] == null) ? null : Rdn.escapeValue(values[index]).replace("\0", "\\00");
+        }
+        return escaped;
+    }
+
+    /**
+     * @param value The value to be placed in a search filter as an assertion value
+     * @return The value escaped according to RFC 4515 - {@code null} is returned as-is
+     */
+    public static String escapeFilterValue(String value) {
+        if (value == null) {
+            return null;
+        }
+
+        StringBuilder sb = new StringBuilder(value.length());
+        for (int index = 0; index < value.length(); index++) {
+            char c = value.charAt(index);
+            switch (c) {
+                case '\\':
+                    sb.append("\\5c");
+                    break;
+                case '*':
+                    sb.append("\\2a");
+                    break;
+                case '(':
+                    sb.append("\\28");
+                    break;
+                case ')':
+                    sb.append("\\29");
+                    break;
+                case '\0':
+                    sb.append("\\00");
+                    break;
+                default:
+                    sb.append(c);
+            }
+        }
+        return sb.toString();
     }
 
     protected void processSearchResult(C queryContext, Map<?, ?> ldapConfig, Map<String, Object> attrsMap,

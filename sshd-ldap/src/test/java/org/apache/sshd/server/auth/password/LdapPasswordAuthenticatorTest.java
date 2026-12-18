@@ -74,6 +74,11 @@ public class LdapPasswordAuthenticatorTest extends BaseAuthenticatorTest {
             String password = ue.getValue();
             outputDebugMessage("Authenticate: user=%s, password=%s", username, password);
             assertTrue("Failed to authenticate " + username, auth.authenticate(username, password, session));
+            assertFalse("Unexpected success for wrong password of " + username, auth.authenticate(username, password + "-wrong", session));
+            assertFalse("Unexpected success for wildcard password of " + username, auth.authenticate(username, "*", session));
         }
+
+        assertFalse("Unexpected success for unknown user", auth.authenticate(getCurrentTestName(), getCurrentTestName(), session));
+        assertFalse("Unexpected success for wildcard user", auth.authenticate("*", "*", session));
     }
 }

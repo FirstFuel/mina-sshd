@@ -21,10 +21,10 @@ package org.apache.sshd.client.keyverifier;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
-import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
@@ -78,9 +78,7 @@ public class DefaultKnownHostsServerKeyVerifier extends KnownHostsServerKeyVerif
 
             Pair<String, Object> violation = validateStrictConfigFilePermissions(file);
             if (violation != null) {
-                log.warn("reloadKnownHosts({}) invalid file permissions: {}", file, violation.getFirst());
-                updateReloadAttributes();
-                return Collections.emptyList();
+                throw new AccessDeniedException(file.toString(), null, "Invalid file permissions: " + violation.getFirst());
             }
         }
 

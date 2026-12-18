@@ -33,6 +33,7 @@ import java.nio.file.Files;
 import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 
@@ -182,6 +183,21 @@ public class KnownHostEntry extends HostPatternsHolder {
      * @throws IOException If failed to parse the read configuration
      */
     public static List<KnownHostEntry> readKnownHostEntries(BufferedReader rdr) throws IOException {
+        return readKnownHostEntries(rdr, null);
+    }
+
+    /**
+     * Reads configuration entries
+     *
+     * @param rdr The {@link BufferedReader} to use
+     * @param skipped If not {@code null} then lines that cannot be parsed are
+     * skipped and a description of each failure is added to this collection
+     * instead of failing the whole read
+     * @return The {@link List} of read {@link KnownHostEntry}-ies
+     * @throws IOException If failed to read the data, or to parse a line and
+     * no {@code skipped} collection was provided
+     */
+    public static List<KnownHostEntry> readKnownHostEntries(BufferedReader rdr, Collection<String> skipped) throws IOException {
         List<KnownHostEntry> entries = null;
 
         int lineNumber = 1;
@@ -212,8 +228,12 @@ public class KnownHostEntry extends HostPatternsHolder {
                 }
                 entries.add(entry);
             } catch (RuntimeException | Error e) {   // TODO consider consulting a user callback
-                throw new StreamCorruptedException("Failed (" + e.getClass().getSimpleName() + ")"
-                        + " to parse line #" + lineNumber + " '" + line + "': " + e.getMessage());
+                String msg = "Failed (" + e.getClass().getSimpleName() + ")"
+                        + " to parse line #" + lineNumber + " '" + line + "': " + e.getMessage();
+                if (skipped == null) {
+                    throw new StreamCorruptedException(msg);
+                }
+                skipped.add(msg);
             }
         }
 

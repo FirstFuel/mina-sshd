@@ -45,6 +45,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipalLookupService;
 import java.nio.file.attribute.UserPrincipalNotFoundException;
 import java.nio.file.spi.FileSystemProvider;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Date;
@@ -58,6 +59,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.apache.sshd.client.SshClient;
+import org.apache.sshd.client.keyverifier.AcceptAllServerKeyVerifier;
+import org.apache.sshd.client.keyverifier.RejectAllServerKeyVerifier;
+import org.apache.sshd.client.keyverifier.RequiredServerKeyVerifier;
+import org.apache.sshd.client.keyverifier.ServerKeyVerifier;
 import org.apache.sshd.client.session.ClientSession;
 import org.apache.sshd.common.PropertyResolverUtils;
 import org.apache.sshd.common.file.FileSystemFactory;
@@ -68,6 +73,7 @@ import org.apache.sshd.common.util.GenericUtils;
 import org.apache.sshd.common.util.OsUtils;
 import org.apache.sshd.common.util.io.IoUtils;
 import org.apache.sshd.server.SshServer;
+import org.apache.sshd.server.auth.password.PasswordAuthenticator;
 import org.apache.sshd.server.scp.ScpCommandFactory;
 import org.apache.sshd.server.subsystem.sftp.SftpSubsystem;
 import org.apache.sshd.server.subsystem.sftp.SftpSubsystemFactory;
@@ -84,6 +90,7 @@ import org.junit.runners.MethodSorters;
 public class SftpFileSystemTest extends BaseTestSupport {
     private static SshServer sshd;
     private static int port;
+    private static ServerKeyVerifier serverKeyVerifier;
 
     private final FileSystemFactory fileSystemFactory;
 
@@ -100,6 +107,7 @@ public class SftpFileSystemTest extends BaseTestSupport {
         sshd.setCommandFactory(new ScpCommandFactory());
         sshd.start();
         port = sshd.getPort();
+        serverKeyVerifier = new RequiredServerKeyVerifier(sshd.getKeyPairProvider().loadKeys().iterator().next().getPublic());
     }
 
     @AfterClass
@@ -122,6 +130,7 @@ public class SftpFileSystemTest extends BaseTestSupport {
     public void testFileSystem() throws Exception {
         try (FileSystem fs = FileSystems.newFileSystem(createDefaultFileSystemURI(),
                 GenericUtils.<String, Object>mapBuilder()
+                        .put(SftpFileSystemProvider.SERVER_KEY_VERIFIER_PROP_NAME, serverKeyVerifier)
                         .put(SftpFileSystemProvider.READ_BUFFER_PROP_NAME, IoUtils.DEFAULT_COPY_SIZE)
                         .put(SftpFileSystemProvider.WRITE_BUFFER_PROP_NAME, IoUtils.DEFAULT_COPY_SIZE)
                         .build())) {
@@ -139,7 +148,7 @@ public class SftpFileSystemTest extends BaseTestSupport {
 
         int expectedVersion = (SftpSubsystem.LOWER_SFTP_IMPL + SftpSubsystem.HIGHER_SFTP_IMPL) / 2;
         params.put(SftpFileSystemProvider.VERSION_PARAM, expectedVersion);
-        try (SftpFileSystem fs = (SftpFileSystem) FileSystems.newFileSystem(createDefaultFileSystemURI(params), Collections.<String, Object>emptyMap())) {
+        try (SftpFileSystem fs = (SftpFileSystem) FileSystems.newFileSystem(createDefaultFileSystemURI(params), createDefaultEnv())) {
             try (SftpClient sftpClient = fs.getClient()) {
                 assertEquals("Mismatched negotiated version", expectedVersion, sftpClient.getVersion());
 
@@ -166,6 +175,7 @@ public class SftpFileSystemTest extends BaseTestSupport {
 
         try (FileSystem fs = FileSystems.newFileSystem(createDefaultFileSystemURI(),
                 GenericUtils.<String, Object>mapBuilder()
+                        .put(SftpFileSystemProvider.SERVER_KEY_VERIFIER_PROP_NAME, serverKeyVerifier)
                     .put(SftpFileSystemProvider.READ_BUFFER_PROP_NAME, SftpClient.MIN_READ_BUFFER_SIZE)
                     .put(SftpFileSystemProvider.WRITE_BUFFER_PROP_NAME, SftpClient.MIN_WRITE_BUFFER_SIZE)
                     .build())) {
@@ -223,7 +233,7 @@ public class SftpFileSystemTest extends BaseTestSupport {
         Path lclFile = lclSftp.resolve(getCurrentTestName() + ".txt");
         Files.deleteIfExists(lclFile);
         byte[] expected = (getClass().getName() + "#" + getCurrentTestName() + "(" + new Date() + ")").getBytes(StandardCharsets.UTF_8);
-        try (FileSystem fs = FileSystems.newFileSystem(createDefaultFileSystemURI(), Collections.emptyMap())) {
+        try (FileSystem fs = FileSystems.newFileSystem(createDefaultFileSystemURI(), createDefaultEnv())) {
             Path parentPath = targetPath.getParent();
             String remFilePath = Utils.resolveRelativeRemotePath(parentPath, lclFile);
             Path file = fs.getPath(remFilePath);
@@ -249,7 +259,7 @@ public class SftpFileSystemTest extends BaseTestSupport {
 
     @Test
     public void testFileStore() throws IOException {
-        try (FileSystem fs = FileSystems.newFileSystem(createDefaultFileSystemURI(), Collections.emptyMap())) {
+        try (FileSystem fs = FileSystems.newFileSystem(createDefaultFileSystemURI(), createDefaultEnv())) {
             Iterable<FileStore> iter = fs.getFileStores();
             assertTrue("Not a list", iter instanceof List<?>);
 
@@ -267,6 +277,40 @@ public class SftpFileSystemTest extends BaseTestSupport {
             for (Class<? extends FileAttributeView> type : SftpFileSystemProvider.UNIVERSAL_SUPPORTED_VIEWS) {
                 assertTrue("Unsupported view type: " + type.getSimpleName(), store.supportsFileAttributeView(type));
             }
+        }
+    }
+
+    @Test
+    public void testUnverifiedServerKeyRejectedBeforePasswordSent() throws Exception {
+        AtomicInteger authCount = new AtomicInteger();
+        PasswordAuthenticator authenticator = sshd.getPasswordAuthenticator();
+        sshd.setPasswordAuthenticator((username, password, session) -> {
+            authCount.incrementAndGet();
+            return authenticator.authenticate(username, password, session);
+        });
+        try {
+            // default (known hosts) verifier and an explicit rejecting one
+            for (Map<String, ?> env : Arrays.asList(Collections.<String, Object>emptyMap(),
+                    Collections.singletonMap(SftpFileSystemProvider.SERVER_KEY_VERIFIER_PROP_NAME, RejectAllServerKeyVerifier.INSTANCE))) {
+                try (FileSystem fs = FileSystems.newFileSystem(createDefaultFileSystemURI(), env)) {
+                    fail("Unexpected success for env=" + env + ": " + fs);
+                } catch (IOException e) {
+                    outputDebugMessage("%s: %s", e.getClass().getSimpleName(), e.getMessage());
+                }
+            }
+        } finally {
+            sshd.setPasswordAuthenticator(authenticator);
+        }
+        assertEquals("Password sent to unverified server", 0, authCount.get());
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void testServerKeyVerifierPropertyRequiresOwnClient() throws IOException {
+        try (SshClient client = setupTestClient()) {
+            client.start();
+            SftpFileSystemProvider provider = new SftpFileSystemProvider(client);
+            provider.newFileSystem(createDefaultFileSystemURI(),
+                Collections.singletonMap(SftpFileSystemProvider.SERVER_KEY_VERIFIER_PROP_NAME, AcceptAllServerKeyVerifier.INSTANCE));
         }
     }
 
@@ -473,6 +517,10 @@ public class SftpFileSystemTest extends BaseTestSupport {
         }
 
         Files.delete(file1);
+    }
+
+    private static Map<String, Object> createDefaultEnv() {
+        return Collections.singletonMap(SftpFileSystemProvider.SERVER_KEY_VERIFIER_PROP_NAME, serverKeyVerifier);
     }
 
     private URI createDefaultFileSystemURI() {
