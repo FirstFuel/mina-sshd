@@ -640,10 +640,12 @@ public class KnownHostsServerKeyVerifierTest extends BaseTestSupport {
     public void testRejectIfStrictPermissionsViolated() throws Exception {
         Assume.assumeTrue("Permissions checked only on Unix", OsUtils.isUNIX());
         Path path = createKnownHostsCopy();
-        Set<PosixFilePermission> perms = EnumSet.copyOf(Files.getPosixFilePermissions(path));
+        Set<PosixFilePermission> originalPerms = EnumSet.copyOf(Files.getPosixFilePermissions(path));
+        byte[] contents = Files.readAllBytes(path);
+
+        Set<PosixFilePermission> perms = EnumSet.copyOf(originalPerms);
         perms.add(PosixFilePermission.OTHERS_WRITE);
         Files.setPosixFilePermissions(path, perms);
-        byte[] contents = Files.readAllBytes(path);
 
         AtomicInteger delegateCount = new AtomicInteger(0);
         ServerKeyVerifier delegate = (clientSession, remoteAddress, serverKey) -> {
@@ -659,6 +661,7 @@ public class KnownHostsServerKeyVerifierTest extends BaseTestSupport {
         }
 
         assertEquals("Unexpected delegate invocations", 0, delegateCount.get());
+        Files.setPosixFilePermissions(path, originalPerms);
         assertArrayEquals("Known hosts file modified", contents, Files.readAllBytes(path));
     }
 
