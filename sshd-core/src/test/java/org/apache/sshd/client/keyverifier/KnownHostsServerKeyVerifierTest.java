@@ -644,7 +644,7 @@ public class KnownHostsServerKeyVerifierTest extends BaseTestSupport {
         byte[] contents = Files.readAllBytes(path);
 
         Set<PosixFilePermission> perms = EnumSet.copyOf(originalPerms);
-        perms.add(PosixFilePermission.OTHERS_WRITE);
+        perms.add(PosixFilePermission.GROUP_WRITE);
         Files.setPosixFilePermissions(path, perms);
 
         AtomicInteger delegateCount = new AtomicInteger(0);
